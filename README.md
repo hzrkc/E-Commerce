@@ -1,177 +1,77 @@
-# 🛒 E-Commerce Backend (Mikroservis)
+# E-Commerce order backend
 
-🇹🇷 Türkçe dokümantasyon aşağıda.  
-🌐 [English version here →](./README.en.md)
+[![CI](https://github.com/hzrkc/E-Commerce/actions/workflows/ci.yml/badge.svg)](https://github.com/hzrkc/E-Commerce/actions/workflows/ci.yml)
 
----
+A small .NET 10 backend that takes orders over HTTP and processes them in the background. It is a sample project about one question: how do you accept an order without losing it, selling the same item twice, or showing it to the wrong person?
 
-# 🛒 E-Commerce Backend - Mikroservis Projesi
+```mermaid
+flowchart LR
+    client([Client]) --> api[API]
+    api -->|"stock + order + message,<br/>one transaction"| db[(PostgreSQL)]
+    api <-->|order lists| redis[(Redis)]
+    db -->|unsent messages| worker[Worker]
+    worker <-->|"orders.placed"| mq[[RabbitMQ]]
+    worker -->|order status| db
+```
 
-Bu proje, .NET 8 ile geliştirilmiş bir e-ticaret mikroservis mimarisi örneğidir. Aşağıdaki bileşenleri içerir:
+## How it works
 
-- **API**: Sipariş oluşturma ve listeleme
-- **Worker**: RabbitMQ kuyruğundan sipariş mesajı alır, işler ve Redis'e log atar
-- **PostgreSQL**: Veritabanı
-- **Redis**: Cache ve loglama
-- **RabbitMQ**: Mesajlaşma altyapısı
-- **JWT**: Kimlik doğrulama
-- **Serilog**: Loglama
+| Problem | Solution |
+| --- | --- |
+| The order is saved but its message is lost | The message is saved in an outbox table in the same transaction as the order. The worker sends it and waits for RabbitMQ to confirm. |
+| Two people buy the last item | One `UPDATE` checks and takes the stock. The database also refuses a negative stock. |
+| The worker stops halfway | A message is acknowledged only after the order is saved, so RabbitMQ delivers it again. |
+| A message arrives twice | The worker locks the order row and skips an order that is no longer pending. |
+| An order keeps failing, or its provider never answers | Each attempt has 30 seconds. After 5 attempts, 10 seconds apart, the order is marked as failed, its stock goes back, and the message moves to `orders.placed.dead`. |
+| Someone asks for another user's order | The user id comes only from the token. The answer is the same 404 as for an order that does not exist. |
+| Redis is down | Order lists come from PostgreSQL. |
 
----
+## Run it
 
-## 🚀 Kurulum
-
-### 0. Ortam Değişkenleri (.env)
-
-Projeye örnek ortam değişkenlerini tanımlamak için `.env.example` dosyası eklenmiştir. Best practice olarak aşağıdaki şekilde oluşturabilirsiniz:
+You need Docker.
 
 ```bash
-cp .env.example.env
+echo "JWT_SECRET_KEY=$(openssl rand -hex 32)" > .env
+docker compose up --build -d
 ```
 
-### 1. Gerekli Bağımlılıklar
-- [.NET 8 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/8.0)
-- [PostgreSQL](https://www.postgresql.org/download/)
-- [RabbitMQ](https://www.rabbitmq.com/download.html)
-- [Redis (Memurai veya Docker)](https://www.memurai.com/download)
-
-### 2. PostgreSQL Veritabanı Kurulumu
-- `ECommerceDb` isimli veritabanı oluştur
-- `appsettings.json` içindeki bağlantı dizesi:
-```json
-"DefaultConnection": "Host=localhost;Port=5432;Database=ECommerceDb;Username=postgres;Password=postgres"
-```
-
-### 3. Redis
-- `localhost:6379` üzerinden çalışıyor olmalı
-- Test: `redis-cli → PING → PONG`
-
-### 4. RabbitMQ
-- Kurulum sonrası şu adresten erişebilirsin:
-  - [http://localhost:15672](http://localhost:15672)
-  - Kullanıcı adı: `guest`, Şifre: `guest`
-
----
-
-## 🧪 Veritabanı Migrasyonu
-```bash
-cd ECommerce.Api
-Update-Database
-```
-
----
-
-## 🧱 Projeyi Çalıştırma
-
-### Visual Studio Kullanıcıları
-- **Çoklu başlatma yapılandırması**: `ECommerce.Api` + `ECommerce.Worker`
-
-### CLI Kullanıcıları
-```bash
-cd ECommerce.Api && dotnet run
-cd ECommerce.Worker && dotnet run
-```
-
----
-
-## 🧰 API Endpoint'leri
-
-### 🔐 Giriş - Token Al
-```
-POST /api/auth/login
-```
-```json
-{
-  "email": "test@example.com",
-  "password": "123"
-}
-```
-
-### 🛒 Sipariş Oluştur
-```
-POST /api/orders
-```
-```json
-{
-  "userId": "<guid>",
-  "productId": "<guid>",
-  "quantity": 2,
-  "paymentMethod": 1
-}
-```
-
-### 📦 Sipariş Listeleme
-```
-GET /api/orders/{userId}
-```
-
----
-
-## 🐳 Docker ile Çalıştırma
-
-`docker-compose.yml` dosyası ile aşağıdaki servisler ayağa kalkar:
-- Redis
-- PostgreSQL
-- RabbitMQ
+The API listens on http://localhost:8080 and creates two demo products. Its OpenAPI document is at `/openapi/v1.json`.
 
 ```bash
-docker-compose up -d
+api=http://localhost:8080/api
+json='Content-Type: application/json'
+
+curl $api/products
+curl -X POST $api/auth/register -H "$json" -d '{"username":"ada","email":"ada@example.com","password":"correct-horse"}'
+curl -X POST $api/auth/login -H "$json" -d '{"username":"ada","password":"correct-horse"}'
+
+# Use the token and a product id from the answers above.
+curl -X POST $api/orders -H "$json" -H "Authorization: Bearer $token" \
+  -d '{"productId":"'$product'","quantity":1,"paymentMethod":"CreditCard"}'
+curl $api/orders -H "Authorization: Bearer $token"
 ```
 
----
+The order starts as `Pending` and becomes `Processed` within about a second.
 
-## 📦 Postman Collection
-- `postman-collection.json` dosyasını içe aktar
-- Authorization → Bearer Token → Login yanıtından gelen token
+## Tests
 
----
+You need the .NET 10 SDK and Docker. The tests start their own PostgreSQL, RabbitMQ and Redis containers and run the real API and worker against them.
 
-### 🧪 Testler
-
-Proje, hem unit test hem de integration test desteği içerir:
-
-#### ✅ Unit Test:
-- `JwtServiceTests.cs`: Token oluşturma servisinin çıktısı doğrulanır
-
-#### ✅ Integration Test:
-- `OrdersControllerTests.cs`: Token olmadan API'ye erişimin engellenip engellenmediği kontrol edilir (401 Unauthorized)
-- `OrdersControllerAuthorizedTests.cs`: Gerçek JWT token ile sipariş oluşturma testi yapılır
-
-#### 🔧 Test Komutları:
 ```bash
-cd ECommerce.Tests
-
 dotnet test
 ```
 
-> Test sırasında `WebApplicationFactory` ile gerçek API ayağa kaldırılır.
+They cover every row of the table above, for example 20 orders at the same moment for one item, two workers with the same message, and a worker that is stopped in the middle of an order. The retry tests use shorter waits than the real settings.
 
-#### ⚠️ Notlar:
-- `ECommerce.Api.csproj` içinde `PreserveCompilationContext = true` tanımlı olmalıdır
-- `Program.cs` içinde `public partial class Program {}` satırı gereklidir
-- Varsayılan test kullanıcıları ve ürün ID’leri setup aşamasında yaratılmalı ya da sabit olarak kullanılmalıdır
+## Limits
 
----
+- Payment and shipping are not real. `IOrderFulfilment` is the place for them. It can be called more than once for the same order, so it needs the order id as its idempotency key.
+- An order can end as failed after an attempt did reach the provider. Real payments would need a refund step there.
+- The order row stays locked while that call runs. A slow provider would need an extra "processing" step instead.
+- A client that sends the same order request twice gets two orders. An idempotency key on the request would prevent that.
+- There is no API for managing products, no refresh token and no login rate limit.
+- Sent messages stay in the outbox table. A busy system would delete old ones.
 
-## 🔍 Test Akışı
-1. Login → Token al
-2. Sipariş oluştur
-3. Sipariş veritabanına eklenir, RabbitMQ'ya gönderilir
-4. Worker kuyruğu dinler → siparişi işler → `ProcessedAt` ve `Status` güncellenir
-5. Redis'e `order_processed:{id}` şeklinde log düşer
-6. GET /api/orders ile sipariş görüntülenebilir
+## License
 
----
-
-## 📂 Proje Yapısı
-```
-ECommerce.Api         → Web API
-ECommerce.Worker      → RabbitMQ mesaj işleyici (Background Service)
-ECommerce.Infrastructure → DbContext, Repository, Cache
-ECommerce.Shared      → DTO, Events, Constants, Enums
-```
-
----
-
-## 📝 Lisans
-MIT
+[MIT](LICENSE)

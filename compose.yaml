@@ -1,0 +1,55 @@
+# For trying the project on your own machine. The passwords are examples, and every port only listens on localhost.
+services:
+  api:
+    build:
+      context: .
+      args: { PROJECT: ECommerce.Api }
+    environment:
+      ConnectionStrings__Postgres: Host=postgres;Database=ecommerce;Username=ecommerce;Password=local-only;GSS Encryption Mode=Disable
+      ConnectionStrings__Redis: redis:6379
+      Jwt__SecretKey: ${JWT_SECRET_KEY:?Create .env first, see README.md}
+      PrepareDemoData: "true"
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  worker:
+    build:
+      context: .
+      args: { PROJECT: ECommerce.Worker }
+    environment:
+      ConnectionStrings__Postgres: Host=postgres;Database=ecommerce;Username=ecommerce;Password=local-only;GSS Encryption Mode=Disable
+      ConnectionStrings__Redis: redis:6379
+      RabbitMq__Uri: amqp://ecommerce:local-only@rabbitmq:5672/
+    restart: unless-stopped
+    depends_on:
+      api: { condition: service_started }
+      rabbitmq: { condition: service_started }
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ecommerce
+      POSTGRES_USER: ecommerce
+      POSTGRES_PASSWORD: local-only
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "ecommerce"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ecommerce
+      RABBITMQ_DEFAULT_PASS: local-only
+    ports: ["127.0.0.1:15672:15672"]
+    volumes: ["rabbitmq:/var/lib/rabbitmq"]
+
+volumes:
+  postgres:
+  rabbitmq:
