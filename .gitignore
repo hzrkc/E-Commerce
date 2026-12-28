@@ -55,3 +55,7 @@ nunit-*.xml
 
 # ENV
 .env
+# Editors
+.vs/
+.idea/
+*.user
